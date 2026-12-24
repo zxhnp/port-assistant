@@ -255,8 +255,8 @@ impl<F: Fn(Event)> Actor<F> {
                     .flow_control(flow_control)
                     .open_native_async()
                     .map_err(|error| format!("无法打开串口 {port}：{error}"))?;
-                apply_extended_parity(&stream, &parity)
-                    .map_err(|error| format!("串口 {port} 校验设置失败：{error}"))?;
+                apply_serial_settings(&stream, &parity, flow_control)
+                    .map_err(|error| format!("串口 {port} 参数设置失败：{error}"))?;
                 self.endpoint = port.clone();
                 self.add_stream(0, port, stream);
             }
@@ -724,9 +724,10 @@ impl<F: Fn(Event)> Actor<F> {
 }
 
 #[cfg(windows)]
-fn apply_extended_parity(
+fn apply_serial_settings(
     stream: &tokio_serial::SerialStream,
     parity: &Parity,
+    flow_control: tokio_serial::FlowControl,
 ) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Devices::Communication::{
@@ -734,10 +735,14 @@ fn apply_extended_parity(
     };
 
     let parity = match parity {
-        Parity::Mark => MARKPARITY,
-        Parity::Space => SPACEPARITY,
-        _ => return Ok(()),
+        Parity::Mark => Some(MARKPARITY),
+        Parity::Space => Some(SPACEPARITY),
+        _ => None,
     };
+    let enable_control_lines = flow_control == tokio_serial::FlowControl::None;
+    if parity.is_none() && !enable_control_lines {
+        return Ok(());
+    }
     let handle = stream.as_raw_handle();
     let mut dcb = DCB {
         DCBlength: size_of::<DCB>() as u32,
@@ -747,9 +752,15 @@ fn apply_extended_parity(
     if unsafe { GetCommState(handle, &mut dcb) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // 保留驱动返回的波特率、流控等设置，仅更新校验类型和 fParity。
-    dcb.Parity = parity;
-    dcb._bitfield |= 1 << 1;
+    if let Some(parity) = parity {
+        dcb.Parity = parity;
+        dcb._bitfield |= 1 << 1;
+    }
+    if enable_control_lines {
+        // 在最终打开的句柄上将 fDtrControl 和 fRtsControl 设为 ENABLE，保留无流控设置。
+        dcb._bitfield &= !((0b11 << 4) | (0b11 << 12));
+        dcb._bitfield |= (0b01 << 4) | (0b01 << 12);
+    }
     if unsafe { SetCommState(handle, &dcb) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -757,9 +768,10 @@ fn apply_extended_parity(
 }
 
 #[cfg(not(windows))]
-fn apply_extended_parity(
+fn apply_serial_settings(
     _stream: &tokio_serial::SerialStream,
     parity: &Parity,
+    _flow_control: tokio_serial::FlowControl,
 ) -> std::io::Result<()> {
     match parity {
         Parity::Mark | Parity::Space => Err(std::io::Error::new(
@@ -1147,17 +1159,21 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "需要本机可用的 Windows 虚拟串口"]
-    async fn virtual_serial_port_applies_mark_and_space_parity() {
+    async fn virtual_serial_port_applies_control_lines_and_extended_parity() {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Devices::Communication::{
-            DCB, GetCommState, MARKPARITY, SPACEPARITY,
+            DCB, GetCommState, MARKPARITY, NOPARITY, SPACEPARITY,
         };
 
         let port = std::env::var("PORT_ASSISTANT_TEST_PORT").expect("请指定虚拟串口");
         let stream = tokio_serial::new(&port, 9600).open_native_async().unwrap();
 
-        for (mode, expected) in [(Parity::Mark, MARKPARITY), (Parity::Space, SPACEPARITY)] {
-            apply_extended_parity(&stream, &mode).unwrap();
+        for (mode, expected) in [
+            (Parity::None, NOPARITY),
+            (Parity::Mark, MARKPARITY),
+            (Parity::Space, SPACEPARITY),
+        ] {
+            apply_serial_settings(&stream, &mode, tokio_serial::FlowControl::None).unwrap();
             let mut dcb = DCB {
                 DCBlength: size_of::<DCB>() as u32,
                 ..Default::default()
@@ -1166,6 +1182,10 @@ mod tests {
             assert_ne!(unsafe { GetCommState(stream.as_raw_handle(), &mut dcb) }, 0);
             assert_eq!(dcb.Parity, expected);
             assert_eq!(dcb.BaudRate, 9600);
+            assert_eq!((dcb._bitfield >> 4) & 0b11, 0b01, "DTR 应保持有效");
+            assert_eq!((dcb._bitfield >> 12) & 0b11, 0b01, "RTS 应保持有效");
+            // CTS/DSR 硬件握手和 XON/XOFF 软件流控均保持关闭。
+            assert_eq!(dcb._bitfield & ((0b11 << 2) | (0b11 << 8)), 0);
         }
     }
 
