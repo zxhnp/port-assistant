@@ -91,13 +91,20 @@ setTheme(dark.value)
 onMounted(() => {
   const container = workspace.value
   const sendInput = container?.querySelector<HTMLElement>('.send-input')
+  const receiveHeader = container?.querySelector<HTMLElement>('.receive-panel .workspace-header')
   if (container && sendInput) {
     workspaceObserver = new ResizeObserver(() => {
-      const bottom = container.getBoundingClientRect().bottom - sendInput.getBoundingClientRect().bottom
+      const bounds = container.getBoundingClientRect()
+      const bottom = bounds.bottom - sendInput.getBoundingClientRect().bottom
       container.style.setProperty('--detail-bottom', `${Math.max(0, bottom)}px`)
+      if (receiveHeader) {
+        const top = receiveHeader.getBoundingClientRect().bottom - bounds.top
+        container.style.setProperty('--detail-top', `${Math.max(0, top)}px`)
+      }
     })
     workspaceObserver.observe(container)
     workspaceObserver.observe(sendInput)
+    if (receiveHeader) workspaceObserver.observe(receiveHeader)
     const sendPanel = container.querySelector<HTMLElement>('.send-panel')
     if (sendPanel) workspaceObserver.observe(sendPanel)
   }
@@ -164,7 +171,7 @@ onBeforeUnmount(() => {
 
         <div ref="workspace" class="workspace">
           <ReceivePanel v-model:paused="paused" v-model:show-time="showTime" v-model:auto-scroll="autoScroll"
-            :rows="visible" :connected="connected" :frame-mode="frameMode" @clear="workbench.clear" />
+            :rows="visible" :connected="connected" :frame-mode="frameMode" :protocol="protocol" @clear="workbench.clear" />
           <SendPanel v-model:input="input" v-model:mode="sendMode" v-model:timed="timed" v-model:interval="intervalMs"
             :frame-mode="frameMode" :packet="packet.value" :input-error="addFrame && !framing.value ? '' : packet.error" :can-send="canSend" :sending="sending" :running="running"
             :timer-busy="timerBusy" :valid-interval="validInterval" @send="workbench.send" @toggle-timer="workbench.toggleTimer" />

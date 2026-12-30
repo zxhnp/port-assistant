@@ -289,6 +289,7 @@ pre:focus-visible {
 .direction-filter label { white-space: nowrap; font-size: 14px; }
 .receive-modes { margin: 0; padding: 0 0 0 12px; border: 0; border-left: 1px solid var(--input); display: flex; gap: 10px; }
 .receive-modes label { display: flex; align-items: center; gap: 5px; white-space: nowrap; font-size: 14px; }
+.receive-encoding { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .log-actions { display: flex; gap: 8px; }
 .receive-body {
   flex: 1;
@@ -299,7 +300,7 @@ pre:focus-visible {
 }
 .frame-detail {
   position: absolute;
-  inset: 55px 12px var(--detail-bottom, 100px) auto;
+  inset: var(--detail-top, 55px) 12px var(--detail-bottom, 100px) auto;
   z-index: 2;
   width: min(100%, 520px);
   background: var(--popover);

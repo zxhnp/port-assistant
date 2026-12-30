@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, reactive, shallowRef, useTemplateRef, watch } from 'vue'
 import { ArrowDownToLine, FileText, X } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -7,18 +7,26 @@ import { Card } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Toggle } from '@/components/ui/toggle'
 import { Message } from '@/lib/message'
 import { displayText, formatHex, formatHexLines } from '@/lib/bytes'
+import type { ReceiveEncoding } from '@/lib/bytes'
+import type { Protocol } from '@/lib/transport'
 import type { LogRow } from '@/composables/useWorkbench'
 
-const props = defineProps<{ rows: LogRow[]; connected: boolean; frameMode: 'hex' | 'text' }>()
+const props = defineProps<{ rows: LogRow[]; connected: boolean; frameMode: 'hex' | 'text'; protocol: Protocol }>()
 const emit = defineEmits<{ clear: [] }>()
 const paused = defineModel<boolean>('paused', { required: true })
 const showTime = defineModel<boolean>('showTime', { required: true })
 const autoScroll = defineModel<boolean>('autoScroll', { required: true })
 const mode = shallowRef<'text' | 'hex'>('text')
+const receiveEncodings = reactive<Record<Protocol, ReceiveEncoding>>({ serial: 'utf-8', udp: 'utf-8', tcp: 'utf-8' })
+const receiveEncoding = computed({
+  get: () => receiveEncodings[props.protocol],
+  set: value => { receiveEncodings[props.protocol] = value },
+})
 const direction = shallowRef<'all' | 'rx' | 'tx'>('all')
 const selected = shallowRef<number | null>(null)
 const detailMode = shallowRef<'text' | 'hex'>('text')
@@ -50,12 +58,29 @@ const visibleRows = computed(() => direction.value === 'all'
   ? props.rows
   : props.rows.filter(row => row.direction === direction.value))
 const active = computed(() => visibleRows.value.find(row => row.id === selected.value))
+
+function payloadText(row: LogRow): string {
+  if (row.rxText) return row.rxText.text[receiveEncodings[row.rxText.protocol]]
+  const { bytes, headerLen, tailLen } = row.packet
+  return new TextDecoder().decode(bytes.subarray(headerLen, bytes.length - tailLen))
+}
+
+function logText(row: LogRow): string {
+  if (!row.rxText) return row.text
+  const text = row.rxText.text[receiveEncodings[row.rxText.protocol]]
+  const preview = text.match(/^.{0,120}/su)?.[0] ?? ''
+  const { bytes, headerLen, tailLen } = row.packet
+  const header = displayText(bytes.subarray(0, headerLen))
+  const tail = preview.length < text.length ? ' …' : displayText(bytes.subarray(bytes.length - tailLen))
+  return (header + displayText(preview) + tail) || '—'
+}
+
 const details = computed(() => {
-  const packet = active.value?.packet
-  if (!packet) return null
-  const { bytes, headerLen, tailLen } = packet
+  const row = active.value
+  if (!row) return null
+  const { bytes, headerLen, tailLen } = row.packet
   const payload = bytes.subarray(headerLen, bytes.length - tailLen)
-  let text = new TextDecoder().decode(payload)
+  let text = payloadText(row)
   if (detailMode.value === 'text' && formatJson.value) {
     try {
       text = JSON.stringify(parseJsonText(text), null, 2)
@@ -92,11 +117,10 @@ function toggleJson(value: boolean) {
     formatJson.value = false
     return
   }
-  const packet = active.value?.packet
-  if (!packet) return
-  const payload = packet.bytes.subarray(packet.headerLen, packet.bytes.length - packet.tailLen)
+  const row = active.value
+  if (!row) return
   try {
-    parseJsonText(new TextDecoder().decode(payload))
+    parseJsonText(payloadText(row))
     formatJson.value = true
   } catch {
     Message.error('当前内容不是有效的 JSON')
@@ -105,6 +129,7 @@ function toggleJson(value: boolean) {
 
 watch([visibleRows, autoScroll, paused], () => void scrollToBottom())
 watch(direction, () => { selected.value = null })
+watch(receiveEncoding, () => { formatJson.value = false })
 </script>
 
 <template>
@@ -135,6 +160,18 @@ watch(direction, () => { selected.value = null })
             <Label for="receive-hex">HEX</Label>
           </div>
         </RadioGroup>
+        <div class="receive-encoding">
+          <Label for="receive-encoding">TXT 解码</Label>
+          <Select v-model="receiveEncoding">
+            <SelectTrigger id="receive-encoding" size="sm" aria-label="接收 TXT 解码">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="utf-8">UTF-8</SelectItem>
+              <SelectItem value="gbk">GBK</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
         <div class="log-actions">
           <Button variant="outline" size="sm" :aria-pressed="paused" @click="paused = !paused">
             {{ paused ? '继续' : '暂停' }}
@@ -150,11 +187,11 @@ watch(direction, () => { selected.value = null })
           {{ connected ? '等待数据…' : '打开连接后，收发记录将在这里显示' }}
         </div>
         <div v-else-if="!visibleRows.length" class="empty-log">暂无符合筛选条件的记录</div>
-        <Button v-for="row in visibleRows" :key="row.id" v-memo="[row, selected === row.id, showTime, mode]"
+        <Button v-for="row in visibleRows" :key="row.id" v-memo="[row, selected === row.id, showTime, mode, row.rxText && receiveEncodings[row.rxText.protocol]]"
           type="button" variant="ghost" class="log-row mono" :aria-pressed="selected === row.id" @click="selectRow(row.id)">
           <time v-if="showTime" class="log-time" :datetime="new Date(row.timestamp).toISOString()">[{{ row.time }}]</time>
           <Badge variant="secondary" class="direction-mark" :class="row.direction">{{ row.direction.toUpperCase() }}</Badge>
-          <span class="log-payload">{{ mode === 'hex' ? row.hex : row.text }}</span>
+          <span class="log-payload">{{ mode === 'hex' ? row.hex : logText(row) }}</span>
         </Button>
       </div>
 

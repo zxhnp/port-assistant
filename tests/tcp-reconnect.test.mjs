@@ -129,3 +129,75 @@ test('默认关闭自动重连时连接失败仅尝试一次', async () => {
     Object.assign(transport, original)
   }
 })
+
+test('TCP 按连接拼接文本，UDP 按各自的数据报解码', async () => {
+  const original = { ...transport }
+  const originalFrame = window.requestAnimationFrame
+  const originalCancel = window.cancelAnimationFrame
+  let callback
+  let frame
+  const first = { id: 1, address: '127.0.0.1:19501' }
+  const second = { id: 2, address: '127.0.0.1:19502' }
+  const listen = { host: '127.0.0.1', port: 19500 }
+  const status = clients => callback({ type: 'status', connected: true, endpoint: '127.0.0.1:19500', clients })
+  const receive = (peer, bytes, headerLen = 0, tailLen = 0) => callback({
+    type: 'messages', rows: [{ direction: 'rx', timestamp: 0, peer, packet: { bytes, headerLen, tailLen } }],
+  })
+  window.requestAnimationFrame = update => { frame = update; return 1 }
+  window.cancelAnimationFrame = () => { frame = undefined }
+  Object.assign(transport, {
+    async connect(connection, _framing, events) {
+      callback = events
+      status(connection.kind === 'tcpServer' ? [first, second] : [])
+    },
+    async disconnect() {},
+    async setFraming() {},
+  })
+  const { state, unmount } = createWorkbench()
+  const latest = () => {
+    frame?.()
+    frame = undefined
+    return state.visible.value.at(-1)
+  }
+  try {
+    await state.connect({ kind: 'tcpServer', local: listen })
+    receive(first.address, [0xe4])
+    assert.equal(latest().rxText.text['utf-8'], '')
+    receive(second.address, [0xe5, 0xa5, 0xbd])
+    assert.equal(latest().rxText.text['utf-8'], '好')
+    receive(first.address, [0xbd, 0xa0])
+    assert.equal(latest().rxText.text['utf-8'], '你')
+    assert.equal(latest().hex, 'BD A0')
+
+    receive(first.address, [0xe4])
+    status([second])
+    status([{ ...first, id: 3 }, second])
+    receive(first.address, [0xe4, 0xbd, 0xa0])
+    assert.equal(latest().rxText.text['utf-8'], '你')
+    receive(first.address, [1, 0xc4, 0xe3, 4], 1, 1)
+    assert.equal(latest().rxText.text.gbk, '你')
+    assert.equal(latest().hex, '01 C4 E3 04')
+
+    await state.disconnect()
+    await state.connect(address)
+    receive(address.remote.host, [0xc4])
+    assert.equal(latest().rxText.text.gbk, '')
+    receive(address.remote.host, [0xe3])
+    assert.equal(latest().rxText.text.gbk, '你')
+
+    await state.disconnect()
+    await state.connect({ kind: 'udp', local: listen, mode: 'unicast' })
+    receive(first.address, [0xe4])
+    assert.equal(latest().rxText.text['utf-8'], '\uFFFD')
+    receive(first.address, [0xbd, 0xa0])
+    assert.equal(latest().rxText.text['utf-8'], '\uFFFD\uFFFD')
+    receive(first.address, [0xc4, 0xe3])
+    assert.equal(latest().rxText.protocol, 'udp')
+    assert.equal(latest().rxText.text.gbk, '你')
+  } finally {
+    unmount()
+    Object.assign(transport, original)
+    window.requestAnimationFrame = originalFrame
+    window.cancelAnimationFrame = originalCancel
+  }
+})

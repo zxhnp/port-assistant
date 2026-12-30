@@ -1,9 +1,9 @@
 import { computed, onBeforeUnmount, shallowRef, watch } from 'vue'
-import { displayText, formatFrameText, formatHex, makePacket, parseFrameText, parseFraming, parseHex } from '@/lib/bytes'
-import type { Framing } from '@/lib/bytes'
+import { displayText, formatFrameText, formatHex, makePacket, parseFrameText, parseFraming, parseHex, ReceiveTextDecoder } from '@/lib/bytes'
+import type { Framing, ReceiveEncoding } from '@/lib/bytes'
 import { Message, messageText } from '@/lib/message'
 import { transport } from '@/lib/transport'
-import type { Connection, Peer, Target, TransportEvent, WireRecord } from '@/lib/transport'
+import type { Connection, Peer, Protocol, Target, TransportEvent, WireRecord } from '@/lib/transport'
 
 export interface ConnectionIndicator {
   tone: 'online' | 'failed' | 'offline'
@@ -16,6 +16,7 @@ export interface LogRow extends Omit<WireRecord, 'packet'> {
   packet: { bytes: Uint8Array; headerLen: number; tailLen: number }
   hex: string
   text: string
+  rxText?: { protocol: Protocol; text: Record<ReceiveEncoding, string> }
 }
 
 export interface TrafficStats {
@@ -91,6 +92,8 @@ export function useWorkbench() {
   const paused = shallowRef(false)
   const visible = shallowRef<LogRow[]>([])
   const trafficStats = shallowRef<TrafficStats>(emptyTrafficStats())
+  const receiveDecoder = new ReceiveTextDecoder()
+  const tcpPeerDecoders = new Map<number, ReceiveTextDecoder>()
   const buffered: LogRow[] = []
   let bufferedBytes = 0
   let nextRow = 1
@@ -156,21 +159,46 @@ export function useWorkbench() {
     })
   }
 
+  function resetReceiveDecoders() {
+    receiveDecoder.reset()
+    tcpPeerDecoders.clear()
+  }
+
+  function decodeReceivedText(kind: Connection['kind'], peer: string | null, bytes: Uint8Array,
+    headerLen: number, tailLen: number): NonNullable<LogRow['rxText']> {
+    const protocol = kind === 'tcpClient' || kind === 'tcpServer' ? 'tcp' : kind
+    const clientId = kind === 'tcpServer' ? clients.value.find(client => client.address === peer)?.id : undefined
+    let decoder = receiveDecoder
+    if (clientId !== undefined) {
+      if (!tcpPeerDecoders.has(clientId)) tcpPeerDecoders.set(clientId, new ReceiveTextDecoder())
+      decoder = tcpPeerDecoders.get(clientId)!
+    }
+    // UDP 收到的是完整数据报，TCP 服务端的半个字符只留给当前客户端。
+    const streaming = headerLen === 0 && tailLen === 0 && kind !== 'udp'
+      && (kind !== 'tcpServer' || clientId !== undefined)
+    return { protocol, text: decoder.read(bytes.subarray(headerLen, bytes.length - tailLen), streaming) }
+  }
+
   function append(received: WireRecord[]) {
     const stats = { tx: { ...trafficStats.value.tx }, rx: { ...trafficStats.value.rx } }
+    const kind = activeConnection.value?.kind
     for (const { packet, ...record } of received) {
       const bytes = Uint8Array.from(packet.bytes)
       stats[record.direction].records++
       stats[record.direction].bytes += bytes.length
       const peek = bytes.subarray(0, 120)
       const end = bytes.length > peek.length ? ' …' : ''
+      const rxText = kind && record.direction === 'rx'
+        ? decodeReceivedText(kind, record.peer, bytes, packet.headerLen, packet.tailLen)
+        : undefined
       buffered.push({
         ...record,
         id: nextRow++,
         time: timeFormat.format(record.timestamp),
         packet: { bytes, headerLen: packet.headerLen, tailLen: packet.tailLen },
         hex: formatHex(peek) + end,
-        text: displayText(peek) + end,
+        text: rxText ? '' : displayText(peek) + end,
+        rxText,
       })
       bufferedBytes += bytes.length
     }
@@ -188,6 +216,7 @@ export function useWorkbench() {
   }
 
   function clear() {
+    resetReceiveDecoders()
     buffered.length = 0
     bufferedBytes = 0
     visible.value = []
@@ -201,6 +230,7 @@ export function useWorkbench() {
         endpoint.value = event.connected ? event.endpoint : ''
         clients.value = event.clients
         if (!event.connected) {
+          resetReceiveDecoders()
           running.value = false
           if (retryConnection) {
             reconnecting.value = true
@@ -210,6 +240,9 @@ export function useWorkbench() {
           }
         } else {
           reconnecting.value = false
+          for (const clientId of tcpPeerDecoders.keys()) {
+            if (!event.clients.some(client => client.id === clientId)) tcpPeerDecoders.delete(clientId)
+          }
         }
         break
       case 'messages':
@@ -257,6 +290,7 @@ export function useWorkbench() {
       return
     }
     busy.value = true
+    resetReceiveDecoders()
     activeConnection.value = connection
     const current = ++generation
     const rule = splitFrames.value ? framing.value.value : null
@@ -325,6 +359,7 @@ export function useWorkbench() {
     const rule: Framing | null = splitFrames.value ? framing.value.value : null
     const key = JSON.stringify(rule)
     if (appliedFraming === key) return
+    resetReceiveDecoders()
     const current = generation
     appliedFraming = key
     try {

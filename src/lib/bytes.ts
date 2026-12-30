@@ -9,6 +9,27 @@ export interface Framing {
   tail: number[]
 }
 
+export type ReceiveEncoding = 'utf-8' | 'gbk'
+
+export class ReceiveTextDecoder {
+  private readonly utf8 = new TextDecoder('utf-8')
+  private readonly gbk = new TextDecoder('gbk')
+
+  reset() {
+    this.utf8.decode()
+    this.gbk.decode()
+  }
+
+  read(bytes: Uint8Array, streaming: boolean): Record<ReceiveEncoding, string> {
+    // 保存两种解码结果，切换显示编码时也能重新查看已经收到的记录。
+    if (!streaming) this.reset()
+    return {
+      'utf-8': this.utf8.decode(bytes, { stream: streaming }),
+      gbk: this.gbk.decode(bytes, { stream: streaming }),
+    }
+  }
+}
+
 export const MAX_PACKET_BYTES = 1024 * 1024
 const hexByte = Array.from({ length: 256 }, (_, byte) =>
   byte.toString(16).padStart(2, '0').toUpperCase(),
@@ -106,8 +127,9 @@ export function formatHexLines(bytes: ArrayLike<number>): string {
   return lines.join('\n')
 }
 
-export function displayText(bytes: Uint8Array): string {
-  return decoder.decode(bytes).replace(/[\x00-\x1F\x7F]/g, char => {
+export function displayText(value: Uint8Array | string): string {
+  const text = typeof value === 'string' ? value : decoder.decode(value)
+  return text.replace(/[\x00-\x1F\x7F]/g, char => {
     if (char === '\r') return '\\r'
     if (char === '\n') return '\\n'
     if (char === '\t') return '\\t'
